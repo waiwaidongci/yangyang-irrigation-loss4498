@@ -15,11 +15,13 @@
 │   │   ├── domain/            灌溉支线漏损筛查的输入约束、算法和样本生成逻辑
 │   │   │   ├── contract.py    定义观测字段、取值范围和计算参数
 │   │   │   ├── algorithm.py   实现直方图梯度提升
+│   │   │   ├── trial.py       试关单编码排单、盲测成数校准、报反译码与禁关重排
 │   │   │   └── fixture.py     生成演示用的合成观测数据
-│   │   ├── models/            读写 PostgreSQL 中的用户、数据集、任务和审计记录
-│   │   ├── routes/            提供登录、数据集导入、任务查询和结果审核接口
-│   │   ├── schemas/           校验数据集和计算任务的请求字段
-│   │   └── services/          处理数据导入、执行计算，并导出审核通过的结果
+│   │   ├── models/            读写 PostgreSQL 中的用户、数据集、任务、审计和试关单记录
+│   │   ├── routes/            提供登录、数据集导入、任务查询、结果审核和试关单接口
+│   │   ├── schemas/           校验数据集、计算任务和试关单的请求字段
+│   │   └── services/          处理数据导入、执行计算、导出和试关单并发编排
+│   ├── tests/                 试关单域算法与 HTTP/事务集成测试（pytest）
 │   ├── Dockerfile             构建 API 和后台进程共用的镜像
 │   └── requirements.txt       后端 Python 依赖
 ├── gateway/                   Nginx 入口配置，将 HTTP 请求转发至后端 API
@@ -64,6 +66,48 @@ curl --fail http://127.0.0.1:18241/api/auth/login \
 ```
 
 后续请求需提供 `Authorization: Bearer <access_token>`。读接口使用 `limit`、`offset` 分页。数据名称在同一工程内唯一，重复上传相同内容返回同一批次 ID。
+
+## 试关单交接（八根同读数支线、只漏一根）
+
+针对 `greenway-valves-w32` 的八根同读数支线 `GV-01..GV-08`（总表同一读数、恰有一根漏损），在原交接流程上增加**试关单**闭环。核心规则与实现见 `backend/src/domain/trial.py`（纯标准库，可脱离数据库单测）。
+
+- **盲测成数对齐**：八场盲测轮流开漏（`BLIND-W32-08`，固定种子评分 0.91–0.97，校准成数 `0.94125`）。`POST /api/blind-tests` 记录盲测；建单时 `pre_trial_confidence` 必须等于盲测校准值（容差 1e-4），校准成数低于 0.90 一律拒单。
+- **整套排好、逐单领取**：`POST /api/trial-plans` 一次生成整套有序试关单（每单一个 `order_no`，如 `TCO-000007`，`seq` 即领取顺序）。默认 `objective=trips_first` 给出**总趟数最少**方案：6 单、停水根次 24，闭合计码为缩短汉明码 `[6,3,3]`，八根支线签名两两汉明距离 ≥ 3。`objective=outage_first` 给出**停水根次最少**方案：15 个互不重叠的单阀单、根次 15、趟数 15（重量和下界证明 W≥15）。响应同时返回 `min_trips_reference`、`min_outage_reference` 与两个最优标记，满足“总趟数和停水根次至少一项最少，再省另一项”。
+- **一次报反仍能认漏**：回单按**实关阀号**（`actual_closed_valves`）与总表 `meter_dropped` 构码，最近邻译码可纠正至多 1 个相反报告；`GET /api/trial-plans/{plan_no}/resolution` 返回 `identified_with_reversal`、认准的 `leak_valve`，以及被纠正的 `corrections[].order_no`。全部回单到齐后计划自动置 `completed` 并写入结论。
+- **领单与回单复水**：`POST /api/trial-orders/{order_no}/claim` 以状态条件更新 + 行锁保证同一单只有一个领取者；`POST .../receipts` 写入追加式回单（`trial_receipts`），默认按回读实关阀号记录复水并把单置 `restored`；也可 `POST .../restore` 按原单号回读实关阀号补复水。
+- **晚到禁关组合与领单并发**：`POST /api/forbidden-combinations` 留存禁关组合（可 `plan_no` 限定）。服务在同一事务内先锁计划行再锁单行，与领单严格串行：已领单按原单号冻结其签发阀组、不受重排影响并照常回读复水；仍为 `planned` 的余单由精确 MILP（scipy/HiGHS，缺失时退化为带界 DFS）在全部禁关组合约束下重排，合并已领单坐标后仍保持距离 ≥ 3（至少可认漏 d≥1）才写回并允许领取；若约束下无法认漏，禁关记录仍落库（`status=infeasible`），余单置 `blocked`、计划置 `blocked`，接口返回 409 `replan_infeasible`，领被冻结单返回 409 `order_blocked`。
+- **查单 SLA**：`GET /api/trial-orders/{order_no}` 走 `trial_orders.order_no` 唯一索引（迁移 `003_trial_close.sql`），响应头 `X-Order-Lookup-Ms` 给出服务端耗时；本机压测 240 次并发查单最大值远低于 300 ms。
+
+典型顺序（令牌同上）：
+
+```bash
+# 1) 查看八根支线与盲测校准
+curl -s http://127.0.0.1:18241/api/valve-branches -H "Authorization: Bearer $T"
+curl -s http://127.0.0.1:18241/api/blind-tests -H "Authorization: Bearer $T"
+
+# 2) 建整套试关单（也可内联 blind_rounds 或引用 blind_session_id）
+curl -s -X POST http://127.0.0.1:18241/api/trial-plans \
+  -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+  -d '{"name":"w32 晨间试关","objective":"trips_first"}'
+
+# 3) 逐单领取 -> 回单（实关阀号 + 总表是否回落；restore 默认 true 即复水）
+curl -s -X POST http://127.0.0.1:18241/api/trial-orders/TCO-000001/claim \
+  -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"claimant_name":"养护班甲"}'
+curl -s -X POST http://127.0.0.1:18241/api/trial-orders/TCO-000001/receipts \
+  -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+  -d '{"meter_dropped":true,"actual_closed_valves":["GV-02","GV-03","GV-06","GV-07"]}'
+
+# 4) 晚到禁关组合（与领单并发；余单自动重排）
+curl -s -X POST http://127.0.0.1:18241/api/forbidden-combinations \
+  -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+  -d '{"plan_no":"TPL-000001","valves":["GV-02","GV-03"],"source":"调度晚到"}'
+
+# 5) 查单（<=300ms）与最终认漏（含一次报反校正）
+curl -s http://127.0.0.1:18241/api/trial-orders/TCO-000001 -H "Authorization: Bearer $T"
+curl -s http://127.0.0.1:18241/api/trial-plans/TPL-000001/resolution -H "Authorization: Bearer $T"
+```
+
+权限：读接口任意已登录角色；建计划、领单、回单、复水、禁关记录允许 `analyst` 与 `reviewer`。演示启动会幂等装载 `BLIND-W32-08` 盲测与示范计划 `绿道w32八支线试关单示范`（6 单）。测试：`cd backend && python -m pytest tests/ -q`（域算法测试无需数据库；API 集成测试在 `DATABASE_URL` 不可达时自动跳过）。
 
 ## 观测与算法
 

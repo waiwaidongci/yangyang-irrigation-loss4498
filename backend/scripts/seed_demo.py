@@ -21,9 +21,19 @@ def seed():
             if users.by_username(conn, role.value) is None:
                 users.insert(conn, role.value, role.value, password_digest(settings.demo_password))
         datasets.insert(conn, SAMPLE_FILE, checksum, rows, None)
-        return conn.execute(
+        result = conn.execute(
             "SELECT (SELECT count(*) FROM users) AS users, (SELECT count(*) FROM datasets) AS datasets"
         ).fetchone()
+    try:
+        from scripts.seed_trial import seed_trial_demo
+
+        trial_result = seed_trial_demo()
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).exception("Trial-close demo seed failed")
+        trial_result = {"seeded": False}
+    return {**result, "trial": trial_result}
 
 
 if __name__ == "__main__":
